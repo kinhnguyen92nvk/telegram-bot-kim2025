@@ -221,6 +221,8 @@ let DAMS_CONFIG = {};
 let MAX_DAY = {};
 let cachedDataRows = [];
 let isDataLoaded = false;
+let lastDataFetchMs = 0;
+const DATA_CACHE_TTL_MS = 12_000;
 
 async function ensureSheetWithHeader(sheetName, headerRow) {
   if (verifiedSheets.has(sheetName)) return;
@@ -401,9 +403,9 @@ async function upsertDamConfig(dam, patch = {}) {
   return DAMS_CONFIG[damU];
 }
 
-/* ================== THAO TÁC DATA VỚI IN-MEMORY CACHE (SIÊU NHANH) ================== */
+/* ================== THAO TÁC DATA VỚI CACHE TỰ LÀM MỚI 12s (KHỚP 100% GOOGLE SHEET) ================== */
 async function getSeasonDataRows(forceRefresh = false) {
-  if (isDataLoaded && !forceRefresh) {
+  if (isDataLoaded && !forceRefresh && (Date.now() - lastDataFetchMs) < DATA_CACHE_TTL_MS) {
     return cachedDataRows;
   }
   const seasonKey = getSeasonKey();
@@ -416,43 +418,8 @@ async function getSeasonDataRows(forceRefresh = false) {
       range: `${dataName}!A2:L`,
     });
     cachedDataRows = r.data.values || [];
-
-    // Nếu vụ 2026_2027 chưa có dữ liệu chính thức (chưa có dòng Hạ thủy 2026-10-06):
-    // Xóa các dòng test cũ của năm nay (giữ nguyên tab DATA/CONFIG năm ngoái) và nạp chuẩn 17 dòng thực tế
-    const hasOfficialSeed = cachedDataRows.some(
-      (row) => row?.[1] === "2026-10-06" && row?.[6] === "Hạ thủy"
-    );
-
-    if (seasonKey === "2026_2027" && !hasOfficialSeed) {
-      await sheets.spreadsheets.values.clear({
-        spreadsheetId: GOOGLE_SHEET_ID,
-        range: `${dataName}!A2:L`,
-      });
-      await sheets.spreadsheets.values.update({
-        spreadsheetId: GOOGLE_SHEET_ID,
-        range: `${dataName}!A2:L${1 + INITIAL_DATA_SEED_2026.length}`,
-        valueInputOption: "USER_ENTERED",
-        requestBody: { values: INITIAL_DATA_SEED_2026 },
-      });
-      cachedDataRows = INITIAL_DATA_SEED_2026.map((row) => [...row]);
-
-      const cfgName = getConfigSheetName(seasonKey);
-      await ensureSheetWithHeader(cfgName, CONFIG_HEADERS);
-      await sheets.spreadsheets.values.clear({
-        spreadsheetId: GOOGLE_SHEET_ID,
-        range: `${cfgName}!A2:G`,
-      });
-      await sheets.spreadsheets.values.update({
-        spreadsheetId: GOOGLE_SHEET_ID,
-        range: `${cfgName}!A2:G${1 + INITIAL_SEASON_SEED.length}`,
-        valueInputOption: "USER_ENTERED",
-        requestBody: { values: INITIAL_SEASON_SEED },
-      });
-      await loadConfigFromSheet();
-      console.log(`✅ Reset & Seeded 17 official rows into ${dataName}`);
-    }
-
     isDataLoaded = true;
+    lastDataFetchMs = Date.now();
     return cachedDataRows;
   } catch (e) {
     console.log(`ℹ️ getSeasonDataRows error:`, e?.message || e);
@@ -621,45 +588,76 @@ async function send(chatId, text, extra = {}) {
 function buildMainKeyboard() {
   return {
     keyboard: [
+      [{ text: "✂️ Ghi nhận cắt kim" }],
       [{ text: "📋 Tình hình các đám" }, { text: "💊 Tình hình đi thuốc" }],
-      [{ text: "📆 Lịch cắt các đám" }, { text: "💊 Ghi nhận ĐI THUỐC" }],
-      [{ text: "🕸️ Ghi nhận TÁCH LƯỚI" }, { text: "📊 THỐNG KÊ MÙA VỤ" }],
-      [{ text: "✏️ Sửa / 🗑️ Xóa dữ liệu" }],
+      [{ text: "💰 Thu nhập" }, { text: "📂 Đầu vụ & Khác" }],
     ],
     resize_keyboard: true,
-    one_time_keyboard: true,
-    is_persistent: false,
+    one_time_keyboard: false,
+    is_persistent: true,
   };
 }
 
-async function showStatsHubMenu(chatId) {
+async function showCutKimMenu(chatId) {
+  const dams = getActiveDams();
+  const inline_keyboard = [];
+  for (let i = 0; i < dams.length; i += 3) {
+    const row = dams.slice(i, i + 3).map((d) => ({
+      text: `✂️ ${d} (${getDamMax(d)}đ)`,
+      callback_data: `CUT_PICK:${d}`,
+    }));
+    inline_keyboard.push(row);
+  }
+  inline_keyboard.push([
+    { text: "✂️ Cắt gộp nhiều đám (gõ lệnh nhanh)", callback_data: "CUT_MULTI_INFO" },
+  ]);
+  await send(chatId, `✂️ GHI NHẬN CẮT KIM — Chọn đám bên dưới:`, {
+    reply_markup: { inline_keyboard },
+  });
+}
+
+async function showIncomeHubMenu(chatId) {
   const inline_keyboard = [
     [
-      { text: "📖 Tổng quan đầu vụ & Kabeki", callback_data: "STATS:OVERVIEW" },
-    ],
-    [
       { text: "📅 Thống kê tháng này", callback_data: "STATS:MONTH" },
-      { text: "🔁 Thống kê theo Vòng", callback_data: "STATS:VONG" },
+      { text: "🔄 Thống kê theo vòng", callback_data: "STATS:VONG" },
     ],
     [
-      { text: "💰 Tổng thu Vụ mùa", callback_data: "STATS:SEASON" },
-      { text: "📋 Lệnh cắt đã gửi", callback_data: "STATS:COMMANDS" },
-    ],
-    [
-      { text: "📂 Xem dữ liệu Vụ cũ", callback_data: "SHOW:LEGACY_SEASON" },
-      { text: "ℹ️ Hướng dẫn cú pháp", callback_data: "STATS:HELP" },
-    ],
-    [
-      { text: "🚢 Mốc Hạ thủy / Thả lưới", callback_data: "STATS:HATHUY" },
-      { text: "➕ Thêm/Sửa Đám & Dây", callback_data: "STATS:ADDDAM" },
+      { text: "🏆 Tổng mùa vụ", callback_data: "STATS:SEASON" },
+      { text: "🧾 Lệnh đã gửi (Sửa/Xóa)", callback_data: "SHOW:EDIT_LIST" },
     ],
   ];
-
   await send(
     chatId,
-    `📊 THỐNG KÊ & QUẢN LÝ MÙA VỤ ${getSeasonDisplay()}\nChọn mục bạn muốn xem bên dưới:`,
+    `💰 THU NHẬP — VỤ MÙA ${getSeasonDisplay()}\nChọn mục muốn xem:`,
     { reply_markup: { inline_keyboard } }
   );
+}
+
+async function showEarlyAndOtherMenu(chatId) {
+  const inline_keyboard = [
+    [
+      { text: "🧵 Tình hình tách Kabeki", callback_data: "STATS:OVERVIEW" },
+      { text: "➕ Ghi nhận tách lưới", callback_data: "SHOW:TACH_MENU" },
+    ],
+    [
+      { text: "⛵ Hạ thủy / Thả lưới", callback_data: "STATS:HATHUY" },
+      { text: "📜 Dữ liệu Vụ cũ", callback_data: "SHOW:LEGACY_SEASON" },
+    ],
+    [
+      { text: "📍 Thêm/Sửa Đám & Dây", callback_data: "STATS:ADDDAM" },
+      { text: "📖 Hướng dẫn cú pháp", callback_data: "STATS:HELP" },
+    ],
+  ];
+  await send(
+    chatId,
+    `📂 ĐẦU VỤ, LƯU TRỮ & CÀI ĐẶT (${getSeasonDisplay()}):`,
+    { reply_markup: { inline_keyboard } }
+  );
+}
+
+async function showStatsHubMenu(chatId) {
+  return showIncomeHubMenu(chatId);
 }
 
 /* ================== PARSE NGÀY LINH HOẠT ================== */
@@ -1946,7 +1944,7 @@ async function reportCutSchedule(chatId) {
 }
 
 async function reportMonth(chatId) {
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows.map(rowToObj);
 
   const now = kst();
@@ -1992,7 +1990,7 @@ async function reportMonth(chatId) {
 }
 
 async function reportByVong(chatId) {
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows.map(rowToObj);
   const withV = assignVongAll(objs);
 
@@ -2030,7 +2028,7 @@ async function reportByVong(chatId) {
 }
 
 async function reportSeasonTotal(chatId) {
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows.map(rowToObj);
 
   let totalWon = 0;
@@ -2059,7 +2057,7 @@ async function reportSeasonTotal(chatId) {
 }
 
 async function reportCommandList(chatId) {
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows
     .map(rowToObj)
     .filter((o) => o.bai && o.baoTau > 0 && o.giaK > 0 && o.won > 0);
@@ -2473,6 +2471,58 @@ async function handleCallbackQuery(cb) {
     return;
   }
 
+  // Chọn đám cắt kim 1 chạm trên Telegram
+  if (data.startsWith("CUT_PICK:")) {
+    const dam = data.split(":")[1];
+    const rows = await getSeasonDataRows();
+    const st = computeBaiState(rows.map(rowToObj), dam);
+    const cleanLbl = st.progress > 0 ? `✅ Cắt sạch nốt ${st.remain}đ` : `✅ Cắt sạch (${st.max}đ)`;
+    const inline_keyboard = [
+      [{ text: `${cleanLbl} + Đã đi thuốc`, callback_data: `CUT_ASK:${dam}:clean:1` }],
+      [{ text: `${cleanLbl} (Chưa đi thuốc)`, callback_data: `CUT_ASK:${dam}:clean:0` }],
+      [{ text: `✂️ Cắt dỡ + Đã đi thuốc`, callback_data: `CUT_ASK:${dam}:partial:1` }],
+      [{ text: `✂️ Cắt dỡ (Chưa đi thuốc)`, callback_data: `CUT_ASK:${dam}:partial:0` }],
+      [{ text: "⬅️ Chọn đám khác", callback_data: "SHOW:CUT_MENU" }],
+    ];
+    await send(
+      chatId,
+      `✂️ CẮT KIM ĐÁM ${dam} (${st.progress > 0 ? `đang dỡ ${st.progress}/${st.max}đ, còn ${st.remain}đ` : `tổng ${st.max}đ`})\nChọn tình trạng cắt & đi thuốc:`,
+      { reply_markup: { inline_keyboard } }
+    );
+    return;
+  }
+
+  if (data.startsWith("CUT_ASK:")) {
+    const [, dam, cutMode, autoTh] = data.split(":");
+    setPendingEdit(chatId, {
+      mode: "CUT_QUICK_ENTRY",
+      bai: dam,
+      cutMode,
+      autoThuoc: autoTh === "1",
+    });
+    const ex = cutMode === "partial" ? "30g 45b 250k (hoặc thêm ngày: 30g 45b 250k 13/12)" : "70b 250k (hoặc thêm ngày: 70b 250k 13/12)";
+    await send(
+      chatId,
+      `✂️ Nhập số liệu cho ${dam} (${cutMode === "partial" ? "Cắt dỡ" : "Cắt sạch"}${autoTh === "1" ? " + Đi thuốc luôn" : ""}):\n👉 Gõ: ${ex}`,
+      { reply_markup: { inline_keyboard: [[{ text: "❌ Hủy", callback_data: "CANCEL_ACTION" }]] } }
+    );
+    return;
+  }
+
+  if (data === "CUT_MULTI_INFO") {
+    await send(
+      chatId,
+      `✂️ CẮT GỘP NHIỀU ĐÁM — Gõ trực tiếp vào ô chat:\n• Gộp 2 đám: B17 + B24 75b 250k\n• Gộp kèm ngày: B17 + B24 75b 250k 10/12`,
+      { reply_markup: buildMainKeyboard() }
+    );
+    return;
+  }
+
+  if (data === "SHOW:CUT_MENU") return showCutKimMenu(chatId);
+  if (data === "SHOW:THUOC_MENU") return showThuocMenu(chatId);
+  if (data === "SHOW:TACH_MENU") return showTachLuoiMenu(chatId);
+  if (data === "SHOW:CUT_SCHEDULE") return reportCutSchedule(chatId);
+
   // Thống kê mùa vụ hub callbacks
   if (data === "STATS:OVERVIEW") return reportOverviewAndKabeki(chatId);
   if (data === "STATS:MONTH") return reportMonth(chatId);
@@ -2660,8 +2710,11 @@ async function handleTextMessage(msg) {
   // ====== NÚT BẤM MENU DƯỚI KHUNG CHAT ======
   const menuButtons = new Set([
     "/start",
+    "✂️ Ghi nhận cắt kim",
     "📋 Tình hình các đám",
     "💊 Tình hình đi thuốc",
+    "💰 Thu nhập",
+    "📂 Đầu vụ & Khác",
     "📆 Lịch cắt các đám",
     "💊 Ghi nhận ĐI THUỐC",
     "🕸️ Ghi nhận TÁCH LƯỚI",
@@ -2687,18 +2740,33 @@ async function handleTextMessage(msg) {
       chatId,
       `🌊 SỔ KIM SẴN SÀNG - VỤ MÙA ${getSeasonDisplay()}!\nĐã tải ${
         getActiveDams().length
-      } bãi cắt + kho Kabeki.\nBấm biểu tượng ô vuông ⊞ bên cạnh ô chat để mở menu khi cần (menu tự ẩn để dễ đọc).`,
+      } bãi cắt + kho Kabeki.\nChọn menu gọn bên dưới để thao tác ngay:`,
       { reply_markup: buildMainKeyboard() }
     );
-    return;
+    return showCutKimMenu(chatId);
   }
 
-  if (textRaw === "📋 Tình hình các đám") return reportAllDamsStatus(chatId);
-  if (textRaw === "💊 Tình hình đi thuốc") return reportThuocStatus(chatId);
+  if (textRaw === "✂️ Ghi nhận cắt kim") return showCutKimMenu(chatId);
+  if (textRaw === "📋 Tình hình các đám") {
+    await reportAllDamsStatus(chatId);
+    await send(chatId, "📅 Xem nhanh lịch cắt sắp tới:", {
+      reply_markup: { inline_keyboard: [[{ text: "📅 Mở Lịch cắt (+15 ngày)", callback_data: "SHOW:CUT_SCHEDULE" }]] },
+    });
+    return;
+  }
+  if (textRaw === "💊 Tình hình đi thuốc") {
+    await reportThuocStatus(chatId);
+    await send(chatId, "💊 Cần ghi nhận đi thuốc mới?", {
+      reply_markup: { inline_keyboard: [[{ text: "➕ Ghi nhận ĐI THUỐC", callback_data: "SHOW:THUOC_MENU" }]] },
+    });
+    return;
+  }
+  if (textRaw === "💰 Thu nhập") return showIncomeHubMenu(chatId);
+  if (textRaw === "📂 Đầu vụ & Khác") return showEarlyAndOtherMenu(chatId);
   if (textRaw === "📆 Lịch cắt các đám") return reportCutSchedule(chatId);
   if (textRaw === "💊 Ghi nhận ĐI THUỐC") return showThuocMenu(chatId);
   if (textRaw === "🕸️ Ghi nhận TÁCH LƯỚI") return showTachLuoiMenu(chatId);
-  if (textRaw === "📊 THỐNG KÊ MÙA VỤ") return showStatsHubMenu(chatId);
+  if (textRaw === "📊 THỐNG KÊ MÙA VỤ") return showIncomeHubMenu(chatId);
   if (textRaw === "✏️ Sửa / 🗑️ Xóa dữ liệu") return showEditDeleteListMenu(chatId);
 
   // Vẫn hỗ trợ nếu bấm/gõ tên nút cũ
@@ -2805,6 +2873,25 @@ async function handleTextMessage(msg) {
       clearPendingEdit(chatId);
       const dateObj = parseCustomDate(dateToken, false);
       return recordDiThuoc([pEdit.bai], dateObj, chatId, userName, gDelta);
+    }
+    if (pEdit.mode === "CUT_QUICK_ENTRY") {
+      const candidate = /^\d/.test(textRaw) ? `${pEdit.bai} ${textRaw}` : textRaw;
+      const parsedCut = parseWorkLine(candidate);
+      if (!parsedCut || parsedCut.type !== "WORK") {
+        await send(
+          chatId,
+          `❌ Cú pháp chưa đúng. Hãy nhập dạng: 70b 250k hoặc 30g 45b 250k`,
+          { reply_markup: buildMainKeyboard() }
+        );
+        return;
+      }
+      clearPendingEdit(chatId);
+      await handleWorkEntry(parsedCut, chatId, userName);
+      if (pEdit.autoThuoc) {
+        const dObj = parseCustomDate(parsedCut.dateToken, false);
+        await recordDiThuoc([parsedCut.bai], dObj, chatId, userName, parsedCut.gDelta || null);
+      }
+      return;
     }
     if (pEdit.mode === "EDIT_WORK") {
       const candidate = /^\d/.test(textRaw) ? `${pEdit.bai} ${textRaw}` : textRaw;
@@ -3179,6 +3266,394 @@ app.post("/webhook", async (req, res) => {
     }
   } catch (e) {
     console.error("WEBHOOK ERROR:", e?.message || e);
+  }
+});
+
+/* ================== REST API CHO APP ANDROID ĐẾM DÂY ================== */
+const APP_API_KEY = String(process.env.APP_API_KEY || CONFIRM_CODE || "2525").trim();
+
+function verifyAppApiKey(req, res) {
+  const provided = String(
+    req.headers["x-api-key"] || req.query.key || req.body?.apiKey || ""
+  ).trim();
+  if (!APP_API_KEY || provided === APP_API_KEY) {
+    return true;
+  }
+  res.status(401).json({ ok: false, error: "Sai mã API Key" });
+  return false;
+}
+
+app.get("/api/dams", async (req, res) => {
+  if (!verifyAppApiKey(req, res)) return;
+  try {
+    await loadConfigFromSheet();
+    const rows = await getSeasonDataRows(req.query.refresh === "1");
+    const objs = rows.map(rowToObj);
+
+    const dams = Object.keys(DAMS_CONFIG)
+      .filter((k) => k.toUpperCase() !== "KABEKI")
+      .map((damKey) => {
+        const damU = damKey.toUpperCase();
+        const cfg = DAMS_CONFIG[damU] || {};
+        const cutSt = computeBaiState(objs, damU);
+        const thuocSt = computeThuocState(objs, damU);
+        const nextCutDate = cutSt.lastCleanDate
+          ? addDaysYmd(cutSt.lastCleanDate, CUT_INTERVAL_DAYS)
+          : "";
+        return {
+          bai: damU,
+          loaiLuoi: cfg.loaiLuoi || "Lưới Nhà Máy",
+          soDay: Number(cfg.soDay || cutSt.max || 0),
+          cutProgress: Number(cutSt.progress || 0),
+          cutRemaining: Math.max(0, Number(cutSt.max || 0) - Number(cutSt.progress || 0)),
+          cutVong: Number(cutSt.currentVong || 1),
+          lastCleanCutDate: cutSt.lastCleanDate || "",
+          nextCutDate,
+          thuocProgress: Number(thuocSt.progress || 0),
+          thuocRemaining: Math.max(0, Number(thuocSt.max || 0) - Number(thuocSt.progress || 0)),
+          thuocLan: Number(thuocSt.currentLan || 1),
+          lastThuocDate: cfg.ngayThuocCuoi || thuocSt.lastCleanDate || "",
+        };
+      });
+
+    res.json({
+      ok: true,
+      version: VERSION,
+      season: getSeasonDisplay(),
+      dams,
+    });
+  } catch (e) {
+    console.error("API /api/dams ERROR:", e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || "Server error" });
+  }
+});
+
+app.post("/api/report", async (req, res) => {
+  if (!verifyAppApiKey(req, res)) return;
+  try {
+    const action = String(req.body?.action || "CUT").toUpperCase();
+    const damU = String(req.body?.dam || "").trim().toUpperCase();
+    const lines = Math.max(0, Number(req.body?.lines || 0));
+    const bao = Math.max(0, Number(req.body?.bao || 0));
+    const giaK = Math.max(0, Number(req.body?.giaK || 0));
+    const userName = String(req.body?.userName || "App Đếm Dây").trim();
+    const note = String(req.body?.note || "").trim();
+    const targetChatId = String(
+      req.body?.chatId || process.env.DEFAULT_CHAT_ID || ""
+    ).trim();
+
+    if (!damU || lines <= 0) {
+      return res.status(400).json({ ok: false, error: "Thiếu tên đám hoặc số dây > 0" });
+    }
+
+    await loadConfigFromSheet();
+    const nowKst = kst(new Date());
+    const dateYmd = ymd(nowKst);
+    const rows = await getSeasonDataRows(true);
+    const objs = rows.map(rowToObj);
+
+    if (action === "THUOC") {
+      const cfg = DAMS_CONFIG[damU] || {};
+      const st = computeThuocState(objs, damU);
+      const max = st.max || Number(cfg.soDay || DEFAULT_NHA_MAY_DAY);
+      const lan = st.currentLan;
+      const newProgress = Math.min(max, Number(st.progress || 0) + lines);
+      const tinhHinh = newProgress >= max ? "Đi thuốc sạch" : "Đi thuốc dỡ";
+
+      let kcMsg = "";
+      if (tinhHinh === "Đi thuốc sạch") {
+        if (st.lastCleanDate) {
+          const kc = diffDays(st.lastCleanDate, dateYmd);
+          kcMsg = `Lần ${lan} (${newProgress}/${max}đ) - Cách Lần ${lan - 1} (${st.lastCleanDate}): ${kc} ngày`;
+        } else {
+          kcMsg = `Lần ${lan} (${newProgress}/${max}đ)`;
+        }
+        await upsertDamConfig(damU, { ngayThuocCuoi: dateYmd });
+      } else {
+        const remain = Math.max(0, max - newProgress);
+        kcMsg = `Lần ${lan} (Đi dỡ ${newProgress}/${max}đ - còn ${remain}đ)`;
+      }
+
+      const fullNote = note ? `${kcMsg} | ${note}` : kcMsg;
+      await appendSeasonDataRow([
+        new Date().toISOString(),
+        dateYmd,
+        userName,
+        damU,
+        newProgress,
+        max,
+        tinhHinh,
+        0,
+        0,
+        0,
+        0,
+        fullNote,
+      ]);
+
+      const telegramText =
+        `💊 ĐÃ GHI NHẬN ĐI THUỐC (Từ App Đếm Dây)\n📅 Ngày: ${fmtDayVN(nowKst)}\n• Bãi ${damU}: ${fullNote}`;
+      if (targetChatId && BOT_TOKEN) {
+        await send(targetChatId, telegramText, { reply_markup: buildMainKeyboard() }).catch(() => {});
+      }
+
+      return res.json({
+        ok: true,
+        action: "THUOC",
+        dam: damU,
+        tinhHinh,
+        newProgress,
+        max,
+        message: `Đã ghi nhận ${tinhHinh} đám ${damU} (${newProgress}/${max} dây)`,
+      });
+    }
+
+    // Mặc định: Cắt kim (CUT)
+    if (!MAX_DAY[damU]) {
+      await upsertDamConfig(damU, {
+        loaiLuoi: "Lưới Nhà Máy",
+        soDay: Math.max(lines, DEFAULT_NHA_MAY_DAY),
+      });
+    }
+
+    const { max, newProgress, tinhHinh, vong } = buildWorkProgress({
+      allObjs: objs,
+      bai: damU,
+      gDelta: lines,
+    });
+    const bc = baoChuan(bao);
+    const won = bc * giaK * 1000;
+    const totalBefore = objs.reduce((s, o) => s + (o.won || 0), 0);
+    const totalToNow = totalBefore + won;
+    const stBefore = computeBaiState(objs, damU);
+    const forecast =
+      tinhHinh === "Cắt sạch"
+        ? addDaysYmd(dateYmd, CUT_INTERVAL_DAYS)
+        : stBefore.lastCleanDate
+        ? addDaysYmd(stBefore.lastCleanDate, CUT_INTERVAL_DAYS)
+        : "";
+
+    await appendSeasonDataRow([
+      new Date().toISOString(),
+      dateYmd,
+      userName,
+      damU,
+      newProgress,
+      max,
+      tinhHinh,
+      bao,
+      bc,
+      giaK,
+      won,
+      note || "Gửi từ App Đếm Dây",
+    ]);
+
+    const cfg = DAMS_CONFIG[damU];
+    const telegramText =
+      `--- 🌊 SỔ KIM (Vòng: ${vong}) [Từ App] ---\n📅 Ngày: ${fmtDayVN(nowKst)}\n📍 Đám: ${damU} (${cfg?.loaiLuoi || "Lưới Nhà Máy"})\n✂️ Tình hình: ${tinhHinh} (${newProgress}/${max} dây)\n📦 Sản lượng: ${bao} bao lớn (≈ ${bc} bao chuẩn)\n💰 Giá: ${giaK}k\n💵 THU HÔM NAY: ${Number(won).toLocaleString()} ₩\n🏆 TỔNG THU VỤ NÀY: ${moneyToTrieu(totalToNow)} ₩${note ? `\n📝 ${note}` : ""}${forecast ? `\n(Dự kiến cắt lại: ${forecast})` : ""}`;
+
+    if (targetChatId && BOT_TOKEN) {
+      await send(targetChatId, telegramText, { reply_markup: buildMainKeyboard() }).catch(() => {});
+    }
+
+    return res.json({
+      ok: true,
+      action: "CUT",
+      dam: damU,
+      tinhHinh,
+      newProgress,
+      max,
+      vong,
+      won,
+      forecast,
+      message: `Đã ghi nhận ${tinhHinh} đám ${damU} (${newProgress}/${max} dây)`,
+    });
+  } catch (e) {
+    console.error("API /api/report ERROR:", e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || "Server error" });
+  }
+});
+
+/* ================== REST API MỞ RỘNG v8: ĐẦY ĐỦ CHỨC NĂNG NHƯ TELEGRAM BOT ================== */
+app.get("/api/full-state", async (req, res) => {
+  if (!verifyAppApiKey(req, res)) return;
+  try {
+    await loadConfigFromSheet();
+    const rows = await getSeasonDataRows(req.query.refresh === "1");
+    const objs = rows.map((r, idx) => ({ ...rowToObj(r), rowNum: idx + 2 }));
+    const kabeki = getKabekiStats(objs);
+
+    const dams = Object.keys(DAMS_CONFIG)
+      .filter((k) => k.toUpperCase() !== "KABEKI")
+      .map((damKey) => {
+        const damU = damKey.toUpperCase();
+        const cfg = DAMS_CONFIG[damU] || {};
+        const cutSt = computeBaiState(objs, damU);
+        const thuocSt = computeThuocState(objs, damU);
+        const nextCutDate = cutSt.lastCleanDate
+          ? addDaysYmd(cutSt.lastCleanDate, CUT_INTERVAL_DAYS)
+          : "";
+        return {
+          bai: damU,
+          loaiLuoi: cfg.loaiLuoi || "Lưới Nhà Máy",
+          soDay: Number(cfg.soDay || cutSt.max || 0),
+          note: cfg.ghiChu || "",
+          cutProgress: Number(cutSt.progress || 0),
+          cutRemaining: Math.max(0, Number(cutSt.max || 0) - Number(cutSt.progress || 0)),
+          cutVong: Number(cutSt.currentVong || 1),
+          lastCleanCutDate: cutSt.lastCleanDate || "",
+          nextCutDate,
+          thuocProgress: Number(thuocSt.progress || 0),
+          thuocRemaining: Math.max(0, Number(thuocSt.max || 0) - Number(thuocSt.progress || 0)),
+          thuocLan: Number(thuocSt.currentLan || 1),
+          lastThuocDate: cfg.ngayThuocCuoi || thuocSt.lastCleanDate || "",
+        };
+      });
+
+    const nowYm = ymd(kst()).slice(0, 7);
+    let totalWon = 0, totalBao = 0, totalBaoChuan = 0, monthWon = 0, monthBao = 0;
+    const vongMap = {};
+    const assigned = assignVongAll(objs);
+    for (const o of assigned) {
+      if (isWorkRow(o)) {
+        totalWon += Number(o.won || 0);
+        totalBao += Number(o.bao || 0);
+        totalBaoChuan += Number(o.baoChuan || 0);
+        if (String(o.date || "").startsWith(nowYm)) {
+          monthWon += Number(o.won || 0);
+          monthBao += Number(o.bao || 0);
+        }
+        const vKey = `Vòng ${o.vong || 1}`;
+        if (!vongMap[vKey]) vongMap[vKey] = { vong: o.vong || 1, won: 0, bao: 0, count: 0 };
+        vongMap[vKey].won += Number(o.won || 0);
+        vongMap[vKey].bao += Number(o.bao || 0);
+        vongMap[vKey].count += 1;
+      }
+    }
+
+    const recentLogs = objs
+      .filter((o) => o.date || o.tinhHinh)
+      .slice(-30)
+      .reverse()
+      .map((o) => ({
+        rowNum: o.rowNum,
+        date: o.date || "",
+        user: o.user || "",
+        bai: o.bai || "",
+        progress: Number(o.progress || 0),
+        max: Number(o.max || 0),
+        tinhHinh: o.tinhHinh || "",
+        bao: Number(o.bao || 0),
+        baoChuan: Number(o.baoChuan || 0),
+        giaK: Number(o.giaK || 0),
+        won: Number(o.won || 0),
+        note: o.note || "",
+      }));
+
+    res.json({
+      ok: true,
+      version: VERSION,
+      season: getSeasonDisplay(),
+      dams,
+      kabeki,
+      stats: {
+        totalWon,
+        totalBao,
+        totalBaoChuan,
+        monthYm: nowYm,
+        monthWon,
+        monthBao,
+        byVong: Object.values(vongMap).sort((a, b) => a.vong - b.vong),
+      },
+      recentLogs,
+    });
+  } catch (e) {
+    console.error("API /api/full-state ERROR:", e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || "Server error" });
+  }
+});
+
+app.post("/api/action", async (req, res) => {
+  if (!verifyAppApiKey(req, res)) return;
+  try {
+    const type = String(req.body?.type || "").toUpperCase();
+    const userName = String(req.body?.userName || "App Tàu Bu Quang").trim();
+    const nowKst = kst(new Date());
+    const dateYmd = String(req.body?.date || ymd(nowKst)).trim();
+    await loadConfigFromSheet();
+
+    if (type === "NGHI_BIEN") {
+      const reason = String(req.body?.reason || "Tránh bão").trim();
+      const days = Math.max(1, Number(req.body?.days || 1));
+      await appendSeasonDataRow([
+        new Date().toISOString(), dateYmd, userName, "TOÀN TÀU",
+        0, 0, `${reason} (${days} ngày)`, 0, 0, 0, 0,
+        String(req.body?.note || "Gửi từ App Tàu Bu Quang"),
+      ]);
+      return res.json({ ok: true, message: `Đã ghi nhận ${reason} (${days} ngày)` });
+    }
+
+    if (type === "HA_THUY") {
+      await appendSeasonDataRow([
+        new Date().toISOString(), dateYmd, userName, "TOÀN TÀU",
+        0, 0, "Hạ thủy", 0, 0, 0, 0,
+        String(req.body?.note || "Hạ thủy tàu Bu Quang"),
+      ]);
+      return res.json({ ok: true, message: "Đã ghi nhận mốc Hạ thủy hôm nay" });
+    }
+
+    if (type === "TACH_LUOI") {
+      const fromDam = String(req.body?.from || "KABEKI").trim().toUpperCase();
+      const toDam = String(req.body?.to || "").trim().toUpperCase();
+      const lines = Math.max(1, Number(req.body?.lines || 0));
+      if (!toDam) return res.status(400).json({ ok: false, error: "Thiếu đám đích" });
+      const curCfg = DAMS_CONFIG[toDam] || { loaiLuoi: "Lưới Nhà Máy", soDay: 0 };
+      const newTotal = Number(curCfg.soDay || 0) + lines;
+      await upsertDamConfig(toDam, { soDay: newTotal, loaiLuoi: curCfg.loaiLuoi || "Lưới Nhà Máy" });
+      await appendSeasonDataRow([
+        new Date().toISOString(), dateYmd, userName, toDam,
+        lines, newTotal, "Tách lưới", 0, 0, 0, 0,
+        `Tách ${lines} đường từ ${fromDam} sang ${toDam}`,
+      ]);
+      return res.json({ ok: true, message: `Đã tách ${lines} đường từ ${fromDam} sang ${toDam} (tổng ${newTotal}đ)` });
+    }
+
+    if (type === "UPSERT_DAM") {
+      const dam = String(req.body?.dam || "").trim().toUpperCase();
+      const soDay = Math.max(1, Number(req.body?.soDay || 0));
+      const loaiLuoi = String(req.body?.loaiLuoi || "Lưới Nhà Máy").trim();
+      const note = String(req.body?.note || "").trim();
+      if (!dam) return res.status(400).json({ ok: false, error: "Thiếu tên đám" });
+      await upsertDamConfig(dam, { soDay, loaiLuoi, ghiChu: note });
+      return res.json({ ok: true, message: `Đã lưu đám ${dam} (${soDay} dây)` });
+    }
+
+    if (type === "DELETE_ROW") {
+      const rowNum = Number(req.body?.rowNum || 0);
+      if (rowNum < 2) return res.status(400).json({ ok: false, error: "Số dòng không hợp lệ" });
+      await clearSeasonDataRow(rowNum);
+      return res.json({ ok: true, message: `Đã xóa dòng #${rowNum}` });
+    }
+
+    if (type === "EDIT_ROW_DATE") {
+      const rowNum = Number(req.body?.rowNum || 0);
+      const newDate = String(req.body?.newDate || "").trim();
+      if (rowNum < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(newDate)) {
+        return res.status(400).json({ ok: false, error: "Sai số dòng hoặc định dạng ngày YYYY-MM-DD" });
+      }
+      const rows = await getSeasonDataRows(true);
+      const idx = rowNum - 2;
+      if (!rows[idx]) return res.status(404).json({ ok: false, error: "Không tìm thấy dòng" });
+      const updated = [...rows[idx]];
+      while (updated.length < 12) updated.push("");
+      updated[1] = newDate;
+      await updateSeasonDataRow(rowNum, updated);
+      return res.json({ ok: true, message: `Đã đổi ngày dòng #${rowNum} sang ${newDate}` });
+    }
+
+    return res.status(400).json({ ok: false, error: "Loại thao tác không hỗ trợ: " + type });
+  } catch (e) {
+    console.error("API /api/action ERROR:", e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || "Server error" });
   }
 });
 
