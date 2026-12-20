@@ -25,7 +25,7 @@ import { google } from "googleapis";
 const app = express();
 app.use(express.json());
 
-const VERSION = "KIM-SO-KIM-v3.2-TURBO-FAST-2026-FINAL";
+const VERSION = "KIM-SO-KIM-v3.2-TURBO-FAST-2026-FIX873";
 console.log("🚀 RUNNING:", VERSION);
 
 /* ================== ENV ================== */
@@ -697,7 +697,7 @@ function parseCustomDate(token, defaultToYesterday = true) {
 /* ================== TIẾN ĐỘ & TRẠNG THÁI CÁC ĐÁM ================== */
 function computeBaiState(allObjs, bai) {
   const damU = String(bai).toUpperCase();
-  const max = MAX_DAY[damU] || DAMS_CONFIG[damU]?.soDay || DEFAULT_NHA_MAY_DAY;
+  let max = MAX_DAY[damU] || DAMS_CONFIG[damU]?.soDay || DEFAULT_NHA_MAY_DAY;
 
   const sorted = sortByDateTs(allObjs).filter((o) => o.bai === damU);
   let cleanDone = 0;
@@ -708,13 +708,21 @@ function computeBaiState(allObjs, bai) {
   for (const o of sorted) {
     if (!isWorkRow(o)) continue;
     lastWorkDate = o.date || lastWorkDate;
+    const tLow = String(o.tinhHinh || "").toLowerCase();
+    const isExplicitPartial = tLow.includes("dỡ") || tLow.includes("dở");
+    const mRatio = String(o.tinhHinh || "").match(/(\d+)\s*\/\s*(\d+)/);
+    const rowMax = Math.max(max, Number(o.maxG || 0), mRatio ? Number(mRatio[2]) : 0);
+    const p = Number(o.dayG || 0);
 
-    if (Number(o.dayG) >= max && max > 0) {
+    if (isExplicitPartial && p > 0 && p < rowMax) {
+      if (rowMax > max) max = rowMax;
+      progress = Math.min(p, max);
+    } else if (o.tinhHinh.includes("Cắt sạch") || (p >= max && max > 0)) {
       cleanDone += 1;
       progress = 0;
       lastCleanDate = o.date || lastCleanDate;
     } else {
-      progress = Math.min(Number(o.dayG || 0), max);
+      progress = Math.min(p, max);
     }
   }
 
@@ -1182,7 +1190,7 @@ function isThuocRow(o) {
 function computeThuocState(allObjs, dam) {
   const damU = String(dam || "").toUpperCase();
   const cfg = DAMS_CONFIG[damU] || {};
-  const max = Number(cfg.soDay || MAX_DAY[damU] || 60);
+  let max = Number(cfg.soDay || MAX_DAY[damU] || 60);
 
   const sorted = sortByDateTs(allObjs).filter(
     (o) => o.bai === damU && isThuocRow(o)
@@ -1197,10 +1205,19 @@ function computeThuocState(allObjs, dam) {
 
   for (const o of sorted) {
     lastAnyDate = o.date || lastAnyDate;
-    if (
+    const tLow = String(o.tinhHinh || "").toLowerCase();
+    const isExplicitPartial = tLow.includes("dỡ") || tLow.includes("dở");
+    const mRatio = String(o.note || o.tinhHinh || "").match(/(\d+)\s*\/\s*(\d+)/);
+    const rowMax = Math.max(max, Number(o.maxG || 0), mRatio ? Number(mRatio[2]) : 0);
+    const p = Number(o.dayG || 0);
+    if (isExplicitPartial && p > 0 && p < rowMax) {
+      if (rowMax > max) max = rowMax;
+      progress = Math.min(max, Math.max(0, p));
+      partialRows.push({ date: o.date, dayG: progress });
+    } else if (
       o.tinhHinh === "Đi thuốc" ||
       o.tinhHinh === "Đi thuốc sạch" ||
-      (o.dayG >= max && max > 0)
+      (p >= max && max > 0)
     ) {
       cleanCount += 1;
       const diffPrev = lastCleanDate ? diffDays(lastCleanDate, o.date) : null;
@@ -1209,7 +1226,7 @@ function computeThuocState(allObjs, dam) {
       partialRows = [];
       lastCleanDate = o.date || lastCleanDate;
     } else {
-      progress = Math.min(max, Number(o.dayG || 0));
+      progress = Math.min(max, p);
       partialRows.push({ date: o.date, dayG: progress });
     }
   }
@@ -3648,9 +3665,51 @@ app.post("/api/action", async (req, res) => {
       const soDay = Math.max(1, Number(req.body?.soDay || 0));
       const loaiLuoi = String(req.body?.loaiLuoi || "Lưới Nhà Máy").trim();
       const note = String(req.body?.note || "").trim();
-      if (!dam) return res.status(400).json({ ok: false, error: "Thiếu tên đám" });
-      await upsertDamConfig(dam, { soDay, loaiLuoi, ghiChu: note });
+      const ngayThuocCuoi = req.body?.ngayThuocCuoi != null ? String(req.body.ngayThuocCuoi).trim() : undefined;
+      if (!dam || /^\d+(?:\.\d+)?[GBKD]$/i.test(dam)) return res.status(400).json({ ok: false, error: "Tên đám không hợp lệ" });
+      const patch = { soDay, loaiLuoi };
+      if (note) patch.note = note;
+      if (ngayThuocCuoi !== undefined) patch.ngayThuocCuoi = ngayThuocCuoi;
+      await upsertDamConfig(dam, patch);
       return res.json({ ok: true, message: `Đã lưu đám ${dam} (${soDay} dây)` });
+    }
+
+    if (type === "DELETE_CONFIG_DAM") {
+      const targetDam = String(req.body?.dam || "").trim().toUpperCase();
+      if (!targetDam) return res.status(400).json({ ok: false, error: "Thiếu tên đám cần xóa" });
+      const seasonKey = getSeasonKey();
+      const cfgName = getConfigSheetName(seasonKey);
+      const r = await sheets.spreadsheets.values.get({
+        spreadsheetId: GOOGLE_SHEET_ID,
+        range: `${cfgName}!A2:G`,
+      });
+      const cfgRows = r.data.values || [];
+      let cleared = 0;
+      for (let i = 0; i < cfgRows.length; i++) {
+        const key = String(cfgRows[i]?.[0] || "").trim().toUpperCase();
+        if (key === targetDam) {
+          await sheets.spreadsheets.values.clear({
+            spreadsheetId: GOOGLE_SHEET_ID,
+            range: `${cfgName}!A${2 + i}:G${2 + i}`,
+          });
+          cleared++;
+        }
+      }
+      await loadConfigFromSheet();
+      return res.json({ ok: true, cleared, message: `Đã xóa ${cleared} dòng cấu hình ${targetDam}` });
+    }
+
+    if (type === "UPDATE_ROW_RAW") {
+      const rowNum = Number(req.body?.rowNum || 0);
+      const cols = req.body?.cols;
+      if (rowNum < 2 || !Array.isArray(cols) || cols.length < 7) {
+        return res.status(400).json({ ok: false, error: "Sai rowNum hoặc cols" });
+      }
+      const padded = [...cols];
+      while (padded.length < 12) padded.push("");
+      await updateSeasonDataRow(rowNum, padded.slice(0, 12));
+      await getSeasonDataRows(true);
+      return res.json({ ok: true, message: `Đã cập nhật dòng #${rowNum}` });
     }
 
     if (type === "DELETE_ROW") {
