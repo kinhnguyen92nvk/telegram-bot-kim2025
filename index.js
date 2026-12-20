@@ -559,10 +559,11 @@ function sortByDateTs(objs) {
 }
 
 function isWorkRow(o) {
+  const t = String(o.tinhHinh || "");
   return (
     !!o.bai &&
     o.maxG > 0 &&
-    (o.tinhHinh === "Cắt sạch" || o.tinhHinh === "Cắt dỡ")
+    (t === "Cắt sạch" || t.startsWith("Cắt dỡ") || t.startsWith("Cắt dở"))
   );
 }
 
