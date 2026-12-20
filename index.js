@@ -3062,8 +3062,15 @@ async function handleTextMessage(msg) {
         damList.push(u);
       }
     }
+    if (!damList.length) {
+      return send(
+        chatId,
+        "⚠️ Chưa rõ tên đám đi thuốc! Vui lòng ghi rõ tên đám (VD: `thuoc A27` hoặc `thuoc 34 60g 16/12`).",
+        { parse_mode: "Markdown" }
+      );
+    }
     const dateObj = parseCustomDate(dateToken, false);
-    return recordDiThuoc(damList.length ? damList : ["A27"], dateObj, chatId, userName, gDelta);
+    return recordDiThuoc(damList, dateObj, chatId, userName, gDelta);
   }
 
   // Tránh bão
