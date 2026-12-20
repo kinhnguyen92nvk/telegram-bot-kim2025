@@ -302,7 +302,7 @@ async function loadConfigFromSheet() {
 
     rows.forEach((r, idx) => {
       const dam = String(r?.[0] || "").trim().toUpperCase();
-      if (!dam) return;
+      if (!dam || /^\d+(?:\.\d+)?[GBKD]$/i.test(dam)) return;
 
       const loaiLuoi = String(r?.[1] || "").trim() || "Lưới Tự Nhiên";
       let soDay = Number(r?.[2] || 0);
@@ -808,6 +808,7 @@ function parseWorkLine(text) {
 
   const parts = raw.split(/\s+/);
   const bai = (parts[0] || "").toUpperCase();
+  if (!bai || /^\d+(?:\.\d+)?[GBKD]$/i.test(bai)) return null;
 
   const hasB = parts.some((p) => /^\d+b$/i.test(p));
   const hasK = parts.some((p) => /^\d+k$/i.test(p));
@@ -3017,23 +3018,30 @@ async function handleTextMessage(msg) {
     return recordTachLuoi(dam, dateObj, chatId, userName);
   }
 
-  // Đi thuốc (hỗ trợ cả đi sạch và đi dỡ: thuoc A27 | thuoc A27 30 | thuoc A27 30g 15/11)
+  // Đi thuốc (hỗ trợ cả đám thuần số như "34" và đi sạch/đi dỡ: thuoc 34 60g 16/12 | thuoc A27 | thuoc A27 30 | thuoc A27 30g 15/11)
   if (/^(?:di\s*thuoc|thuoc)\s+/i.test(textRaw)) {
     const body = textRaw.replace(/^di\s*thuoc\s+/i, "").replace(/^thuoc\s+/i, "").trim();
-    const parts = body.split(/\s+/);
+    const parts = body.split(/\s+/).filter(Boolean);
+    const hasExplicitG = parts.some((tok) => /^\d+g$/i.test(tok));
     let dateToken = null;
     let gDelta = null;
     const damList = [];
 
     for (const p of parts) {
+      const u = p.toUpperCase();
       if (/^\d+d$/i.test(p) || /^\d{1,2}\/\d{1,2}(\/\d{4})?$/.test(p)) {
         dateToken = p;
       } else if (/^\d+g$/i.test(p)) {
         gDelta = Number(p.slice(0, -1));
       } else if (/^\d+$/.test(p)) {
-        gDelta = Number(p);
-      } else {
-        damList.push(p.toUpperCase());
+        const isKnownNumDam = Boolean(DAMS_CONFIG?.[u] || MAX_DAY?.[u]);
+        if (damList.length === 0 && (isKnownNumDam || hasExplicitG)) {
+          damList.push(u);
+        } else {
+          gDelta = Number(p);
+        }
+      } else if (!/^\d+(?:\.\d+)?[GBKD]$/i.test(u)) {
+        damList.push(u);
       }
     }
     const dateObj = parseCustomDate(dateToken, false);
@@ -3252,10 +3260,30 @@ app.get("/ping", (_, res) =>
   res.json({ ok: true, version: VERSION, season: getSeasonDisplay() })
 );
 
-app.post("/webhook", async (req, res) => {
+const webhookChatQueues = new Map();
+function enqueueWebhookForChat(chatKey, taskFn) {
+  const prev = webhookChatQueues.get(chatKey) || Promise.resolve();
+  const next = prev
+    .catch(() => {})
+    .then(taskFn)
+    .catch((e) => console.error("WEBHOOK ERROR:", e?.message || e))
+    .finally(() => {
+      if (webhookChatQueues.get(chatKey) === next) {
+        webhookChatQueues.delete(chatKey);
+      }
+    });
+  webhookChatQueues.set(chatKey, next);
+}
+
+app.post("/webhook", (req, res) => {
   res.sendStatus(200);
-  try {
-    const body = req.body;
+  const body = req.body;
+  const chatKey = String(
+    body?.callback_query?.message?.chat?.id ||
+      body?.message?.chat?.id ||
+      "global"
+  );
+  enqueueWebhookForChat(chatKey, async () => {
     if (body?.callback_query) {
       await handleCallbackQuery(body.callback_query);
       return;
@@ -3264,9 +3292,7 @@ app.post("/webhook", async (req, res) => {
       await handleTextMessage(body.message);
       return;
     }
-  } catch (e) {
-    console.error("WEBHOOK ERROR:", e?.message || e);
-  }
+  });
 });
 
 /* ================== REST API CHO APP ANDROID ĐẾM DÂY ================== */
