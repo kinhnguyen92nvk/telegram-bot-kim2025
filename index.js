@@ -2173,6 +2173,49 @@ async function syncDamLatestDatesFromData(dam) {
   });
 }
 
+function findRealRowNumOnSheet(rows, criteria) {
+  const tsTarget = String(criteria?.ts || "").trim();
+  const dateTarget = String(criteria?.date || "").trim();
+  const baiTarget = String(criteria?.bai || "").trim().toUpperCase();
+  const thTarget = String(criteria?.tinhHinh || "").trim();
+  const dayGTarget = Number(criteria?.dayG || 0);
+  const hintRowNum = Number(criteria?.rowNum || 0);
+
+  // 1. Ưu tiên tuyệt đối: khớp chính xác ISO timestamp cột A (duy nhất 100%, không bao giờ lệch khi có dòng trống!)
+  if (tsTarget) {
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r && String(r[0] || "").trim() === tsTarget) {
+        return i + 2;
+      }
+    }
+  }
+  // 2. Fallback khớp đồng thời ngày + tên đám + tình hình (+ số dây nếu có) từ mới nhất xuống
+  if (dateTarget && baiTarget) {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const o = rowToObj(rows[i]);
+      if (o.date === dateTarget && o.bai === baiTarget) {
+        if (!thTarget || o.tinhHinh === thTarget) {
+          if (!dayGTarget || o.dayG === dayGTarget) {
+            return i + 2;
+          }
+        }
+      }
+    }
+  }
+  // 3. Fallback chỉ số dòng CHỈ khi dòng đó không trống và khớp tên đám (nếu có truyền bai)
+  if (hintRowNum >= 2) {
+    const idx = hintRowNum - 2;
+    if (idx >= 0 && idx < rows.length && rows[idx] && rows[idx].length > 0) {
+      const o = rowToObj(rows[idx]);
+      if (!baiTarget || o.bai === baiTarget) {
+        return hintRowNum;
+      }
+    }
+  }
+  return -1;
+}
+
 async function showEditDeleteListMenu(chatId) {
   const rows = await getSeasonDataRows();
   const recent = [];
@@ -2679,12 +2722,25 @@ async function handleCallbackQuery(cb) {
   }
 
   if (data.startsWith("DEL_ROW_DO:")) {
-    const rowNum = Number(data.split(":")[1]);
-    const rows = await getSeasonDataRows();
-    const idx0 = rowNum - 2;
-    const oldBai = idx0 >= 0 && rows[idx0] ? rowToObj(rows[idx0]).bai : "";
-    await clearSeasonDataRow(rowNum);
-    if (oldBai) await syncDamLatestDatesFromData(oldBai);
+    const rawParts = data.slice("DEL_ROW_DO:".length).split("|");
+    const rowNum = Number(rawParts[0] || 0);
+    const tsHint = rawParts[1] || "";
+    const dateHint = rawParts[2] || "";
+    const baiHint = rawParts[3] || "";
+    const rows = await getSeasonDataRows(true);
+    const realRowNum = findRealRowNumOnSheet(rows, {
+      rowNum,
+      ts: tsHint,
+      date: dateHint,
+      bai: baiHint,
+    });
+    if (realRowNum >= 2) {
+      const idx0 = realRowNum - 2;
+      const oldBai = idx0 >= 0 && rows[idx0] ? rowToObj(rows[idx0]).bai : baiHint;
+      await clearSeasonDataRow(realRowNum);
+      await getSeasonDataRows(true);
+      if (oldBai) await syncDamLatestDatesFromData(oldBai);
+    }
     await send(chatId, "✅ Đã xóa dòng vừa chọn thành công!", {
       reply_markup: buildMainKeyboard(),
     });
@@ -3623,6 +3679,65 @@ app.get("/api/full-state", async (req, res) => {
   }
 });
 
+app.get("/api/raw-sheet", async (req, res) => {
+  if (!verifyAppApiKey(req, res)) return;
+  try {
+    const seasonKey = getSeasonKey();
+    const cfgName = getConfigSheetName(seasonKey);
+    const dataName = getDataSheetName(seasonKey);
+    const [cfgResp, dataRowsRaw, legacyRowsRaw] = await Promise.all([
+      sheets.spreadsheets.values.get({
+        spreadsheetId: GOOGLE_SHEET_ID,
+        range: `${cfgName}!A2:G`,
+      }),
+      getSeasonDataRows(true),
+      getLegacyDataRows().catch(() => []),
+    ]);
+    await loadConfigFromSheet();
+    const cfgRows = (cfgResp.data.values || [])
+      .filter((r) => r && String(r[0] || "").trim() && !/^\d+(?:\.\d+)?[GBKD]$/i.test(String(r[0] || "").trim()))
+      .map((r) => {
+        const out = [];
+        for (let c = 0; c < 7; c++) out.push(r[c] != null ? String(r[c]) : "");
+        return out;
+      });
+    const dataRows = (dataRowsRaw || []).map((r, idx) => {
+      const cols = [];
+      for (let c = 0; c < 12; c++) cols.push(r && r[c] != null ? String(r[c]) : "");
+      return { rowNum: idx + 2, cols };
+    });
+    const legacyRows = (legacyRowsRaw || []).map((r) => {
+      const cols = [];
+      for (let c = 0; c < 12; c++) cols.push(r && r[c] != null ? String(r[c]) : "");
+      return cols;
+    });
+    let earlySeasonRows = [];
+    try {
+      const earlyResp = await sheets.spreadsheets.values.get({
+        spreadsheetId: GOOGLE_SHEET_ID,
+        range: `DAU_MUA_${seasonKey}!A2:L`,
+      });
+      earlySeasonRows = (earlyResp.data.values || []).map((r) => {
+        const cols = [];
+        for (let c = 0; c < 12; c++) cols.push(r && r[c] != null ? String(r[c]) : "");
+        return cols;
+      });
+    } catch (_) {}
+    res.json({
+      ok: true,
+      source: "GOOGLE_SHEET_LIVE",
+      season: seasonKey.replace("_", "-"),
+      configRows: cfgRows,
+      dataRows,
+      legacyRows,
+      earlySeasonRows,
+    });
+  } catch (e) {
+    console.error("API /api/raw-sheet ERROR:", e?.message || e);
+    res.status(500).json({ ok: false, error: e?.message || "Server error" });
+  }
+});
+
 app.post("/api/action", async (req, res) => {
   if (!verifyAppApiKey(req, res)) return;
   try {
@@ -3723,8 +3838,34 @@ app.post("/api/action", async (req, res) => {
     if (type === "DELETE_ROW") {
       const rowNum = Number(req.body?.rowNum || 0);
       if (rowNum < 2) return res.status(400).json({ ok: false, error: "Số dòng không hợp lệ" });
+      const rows = await getSeasonDataRows(true);
+      const idx0 = rowNum - 2;
+      const oldBai = idx0 >= 0 && rows[idx0] ? rowToObj(rows[idx0]).bai : "";
       await clearSeasonDataRow(rowNum);
-      return res.json({ ok: true, message: `Đã xóa dòng #${rowNum}` });
+      await getSeasonDataRows(true);
+      if (oldBai) await syncDamLatestDatesFromData(oldBai);
+      return res.json({ ok: true, deletedRowNum: rowNum, bai: oldBai, message: `Đã xóa dòng #${rowNum}` });
+    }
+
+    if (type === "DELETE_ROW_MATCH") {
+      const rows = await getSeasonDataRows(true);
+      const realRowNum = findRealRowNumOnSheet(rows, {
+        ts: req.body?.ts,
+        date: req.body?.date,
+        bai: req.body?.bai,
+        tinhHinh: req.body?.tinhHinh,
+        dayG: req.body?.dayG,
+        rowNum: req.body?.rowNum,
+      });
+      if (realRowNum < 2) {
+        return res.json({ ok: true, alreadyGone: true, message: "Dòng này đã được xóa trước đó trên Google Sheet" });
+      }
+      const idx0 = realRowNum - 2;
+      const oldBai = idx0 >= 0 && rows[idx0] ? rowToObj(rows[idx0]).bai : String(req.body?.bai || "").trim().toUpperCase();
+      await clearSeasonDataRow(realRowNum);
+      await getSeasonDataRows(true);
+      if (oldBai) await syncDamLatestDatesFromData(oldBai);
+      return res.json({ ok: true, deletedRowNum: realRowNum, bai: oldBai, message: `Đã xóa vĩnh viễn dòng #${realRowNum} (${oldBai}) trên Google Sheet` });
     }
 
     if (type === "EDIT_ROW_DATE") {
