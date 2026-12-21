@@ -563,7 +563,7 @@ function isWorkRow(o) {
   return (
     !!o.bai &&
     o.maxG > 0 &&
-    (t === "Cắt sạch" || t.startsWith("Cắt dỡ") || t.startsWith("Cắt dở"))
+    t.startsWith("Cắt")
   );
 }
 
@@ -696,6 +696,61 @@ function parseCustomDate(token, defaultToYesterday = true) {
 }
 
 /* ================== TIẾN ĐỘ & TRẠNG THÁI CÁC ĐÁM ================== */
+function resolveSegmentStep(o, prevProgress, curMax, isThuoc) {
+  let max = curMax;
+  const t = String(o.tinhHinh || "");
+  const tLow = t.toLowerCase();
+  const mRatio = String(t || o.note || "").match(/(\d+)\s*\/\s*(\d+)/);
+  const mPlus = t.match(/\+\s*(\d+)\s*đ/i);
+  const rowMax = Math.max(max, Number(o.maxG || 0), mRatio ? Number(mRatio[2]) : 0);
+  if (rowMax > max && (tLow.includes("dỡ") || tLow.includes("dở") || mPlus)) {
+    max = rowMax;
+  }
+
+  const isCleanExact = isThuoc
+    ? (t === "Đi thuốc" || t === "Đi thuốc sạch")
+    : t.includes("Cắt sạch");
+  const isExplicitPartial = (tLow.includes("dỡ") || tLow.includes("dở")) && !tLow.includes("đủ");
+  const isExplicitDone = tLow.includes("đủ") || isCleanExact;
+
+  if (mPlus) {
+    const delta = Math.max(1, Number(mPlus[1]));
+    const nextProg = Math.min(max, prevProgress + delta);
+    const isClean = isExplicitDone || (max > 0 && nextProg >= max);
+    return { delta, nextProg: isClean ? max : nextProg, isClean, max };
+  }
+
+  const rawVal = Number(o.dayG || 0);
+  const ratioFirst = mRatio ? Number(mRatio[1]) : 0;
+  const p = (isExplicitPartial && ratioFirst > 0 && ratioFirst < rowMax) ? ratioFirst : (rawVal > 0 ? rawVal : ratioFirst);
+
+  if (!isExplicitPartial && (isCleanExact || (p >= max && max > 0))) {
+    const delta = prevProgress > 0 ? Math.max(1, max - prevProgress) : max;
+    return { delta, nextProg: max, isClean: true, max };
+  }
+
+  if (prevProgress > 0 && p > 0) {
+    if (p <= prevProgress) {
+      const nextProg = prevProgress + p;
+      const isClean = max > 0 && nextProg >= max;
+      return { delta: p, nextProg: isClean ? max : nextProg, isClean, max };
+    }
+    if (mRatio && ratioFirst > prevProgress) {
+      const nextProg = Math.min(max, ratioFirst);
+      const delta = Math.max(1, nextProg - prevProgress);
+      const isClean = max > 0 && nextProg >= max;
+      return { delta, nextProg: isClean ? max : nextProg, isClean, max };
+    }
+    const nextProg = prevProgress + p;
+    const isClean = max > 0 && nextProg >= max;
+    return { delta: p, nextProg: isClean ? max : nextProg, isClean, max };
+  }
+
+  const safeP = Math.max(0, Math.min(max, p));
+  const isClean = !isExplicitPartial && max > 0 && safeP >= max;
+  return { delta: safeP, nextProg: isClean ? max : safeP, isClean, max };
+}
+
 function computeBaiState(allObjs, bai) {
   const damU = String(bai).toUpperCase();
   let max = MAX_DAY[damU] || DAMS_CONFIG[damU]?.soDay || DEFAULT_NHA_MAY_DAY;
@@ -709,21 +764,14 @@ function computeBaiState(allObjs, bai) {
   for (const o of sorted) {
     if (!isWorkRow(o)) continue;
     lastWorkDate = o.date || lastWorkDate;
-    const tLow = String(o.tinhHinh || "").toLowerCase();
-    const isExplicitPartial = tLow.includes("dỡ") || tLow.includes("dở");
-    const mRatio = String(o.tinhHinh || "").match(/(\d+)\s*\/\s*(\d+)/);
-    const rowMax = Math.max(max, Number(o.maxG || 0), mRatio ? Number(mRatio[2]) : 0);
-    const p = Number(o.dayG || 0);
-
-    if (isExplicitPartial && p > 0 && p < rowMax) {
-      if (rowMax > max) max = rowMax;
-      progress = Math.min(p, max);
-    } else if (o.tinhHinh.includes("Cắt sạch") || (p >= max && max > 0)) {
+    const step = resolveSegmentStep(o, progress, max, false);
+    max = step.max;
+    if (step.isClean) {
       cleanDone += 1;
       progress = 0;
       lastCleanDate = o.date || lastCleanDate;
     } else {
-      progress = Math.min(p, max);
+      progress = step.nextProg;
     }
   }
 
@@ -741,22 +789,36 @@ function computeBaiState(allObjs, bai) {
 
 function buildWorkProgress({ allObjs, bai, gDelta }) {
   const damU = String(bai).toUpperCase();
-  const max = MAX_DAY[damU] || DAMS_CONFIG[damU]?.soDay || DEFAULT_NHA_MAY_DAY;
   const st = computeBaiState(allObjs, damU);
+  const max = st.max || MAX_DAY[damU] || DAMS_CONFIG[damU]?.soDay || DEFAULT_NHA_MAY_DAY;
 
+  let actualDelta;
   let newProgress;
   let tinhHinh;
+  let isClean;
 
-  if (!gDelta) {
+  if (!gDelta || Number(gDelta) <= 0) {
+    actualDelta = st.progress > 0 ? Math.max(1, max - st.progress) : max;
     newProgress = max;
-    tinhHinh = "Cắt sạch";
+    isClean = true;
+    tinhHinh = st.progress > 0 ? `Cắt (+${actualDelta}đ · đủ ${max}/${max})` : "Cắt sạch";
   } else {
-    newProgress = Math.min(max, Number(st.progress || 0) + Number(gDelta));
-    tinhHinh = newProgress >= max ? "Cắt sạch" : "Cắt dỡ";
+    actualDelta = Math.max(1, Math.round(Number(gDelta)));
+    const sum = Number(st.progress || 0) + actualDelta;
+    if (sum >= max) {
+      actualDelta = st.progress > 0 ? Math.max(1, max - st.progress) : max;
+      newProgress = max;
+      isClean = true;
+      tinhHinh = st.progress > 0 ? `Cắt (+${actualDelta}đ · đủ ${max}/${max})` : "Cắt sạch";
+    } else {
+      newProgress = sum;
+      isClean = false;
+      tinhHinh = `Cắt dỡ (+${actualDelta}đ · ${newProgress}/${max})`;
+    }
   }
 
   const vong = st.currentVong;
-  return { max, newProgress, tinhHinh, vong };
+  return { max, actualDelta, newProgress, tinhHinh, vong, isClean };
 }
 
 function computeLastPartialDelta(allObjs, bai) {
@@ -780,6 +842,8 @@ function computeLastPartialDelta(allObjs, bai) {
 function assignVongAll(objs) {
   const sorted = sortByDateTs(objs);
   const doneMap = new Map();
+  const progMap = new Map();
+  const maxMap = new Map();
   const out = [];
 
   for (const o of sorted) {
@@ -788,13 +852,20 @@ function assignVongAll(objs) {
       continue;
     }
     const bai = o.bai;
-    const max = MAX_DAY[bai] || o.maxG || DEFAULT_NHA_MAY_DAY;
+    const curMax = maxMap.get(bai) || MAX_DAY[bai] || o.maxG || DEFAULT_NHA_MAY_DAY;
     const done = doneMap.get(bai) || 0;
+    const prevP = progMap.get(bai) || 0;
     const vong = Math.max(1, done + 1);
-    const clean = max > 0 && Number(o.dayG) >= Number(max);
+    const step = resolveSegmentStep(o, prevP, curMax, false);
+    maxMap.set(bai, step.max);
 
-    out.push({ ...o, vong, isClean: clean });
-    if (clean) doneMap.set(bai, done + 1);
+    out.push({ ...o, vong, isClean: step.isClean });
+    if (step.isClean) {
+      doneMap.set(bai, done + 1);
+      progMap.set(bai, 0);
+    } else {
+      progMap.set(bai, step.nextProg);
+    }
   }
   return out;
 }
@@ -1016,11 +1087,12 @@ async function processWorkEntry(parsed, chatId, userName) {
   const workDate = parseCustomDate(parsed.dateToken, true);
   const dateYmd = ymd(workDate);
 
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows.map(rowToObj);
+  const objsUpToDate = objs.filter((o) => !o.date || o.date <= dateYmd);
 
-  const { max, newProgress, tinhHinh, vong } = buildWorkProgress({
-    allObjs: objs,
+  const { max, actualDelta, newProgress, tinhHinh, vong, isClean } = buildWorkProgress({
+    allObjs: objsUpToDate,
     bai: damU,
     gDelta: parsed.gDelta,
   });
@@ -1031,20 +1103,19 @@ async function processWorkEntry(parsed, chatId, userName) {
   const totalBefore = objs.reduce((s, o) => s + (o.won || 0), 0);
   const totalToNow = totalBefore + won;
 
-  const stBefore = computeBaiState(objs, damU);
-  const forecast =
-    tinhHinh === "Cắt sạch"
-      ? addDaysYmd(dateYmd, CUT_INTERVAL_DAYS)
-      : stBefore.lastCleanDate
-      ? addDaysYmd(stBefore.lastCleanDate, CUT_INTERVAL_DAYS)
-      : "";
+  const stBefore = computeBaiState(objsUpToDate, damU);
+  const forecast = isClean
+    ? addDaysYmd(dateYmd, CUT_INTERVAL_DAYS)
+    : stBefore.lastCleanDate
+    ? addDaysYmd(stBefore.lastCleanDate, CUT_INTERVAL_DAYS)
+    : "";
 
   await appendSeasonDataRow([
     new Date().toISOString(),
     dateYmd,
     userName,
     damU,
-    newProgress,
+    actualDelta,
     max,
     tinhHinh,
     parsed.b,
@@ -1206,20 +1277,9 @@ function computeThuocState(allObjs, dam) {
 
   for (const o of sorted) {
     lastAnyDate = o.date || lastAnyDate;
-    const tLow = String(o.tinhHinh || "").toLowerCase();
-    const isExplicitPartial = tLow.includes("dỡ") || tLow.includes("dở");
-    const mRatio = String(o.note || o.tinhHinh || "").match(/(\d+)\s*\/\s*(\d+)/);
-    const rowMax = Math.max(max, Number(o.maxG || 0), mRatio ? Number(mRatio[2]) : 0);
-    const p = Number(o.dayG || 0);
-    if (isExplicitPartial && p > 0 && p < rowMax) {
-      if (rowMax > max) max = rowMax;
-      progress = Math.min(max, Math.max(0, p));
-      partialRows.push({ date: o.date, dayG: progress });
-    } else if (
-      o.tinhHinh === "Đi thuốc" ||
-      o.tinhHinh === "Đi thuốc sạch" ||
-      (p >= max && max > 0)
-    ) {
+    const step = resolveSegmentStep(o, progress, max, true);
+    max = step.max;
+    if (step.isClean) {
       cleanCount += 1;
       const diffPrev = lastCleanDate ? diffDays(lastCleanDate, o.date) : null;
       rounds.push({ lan: cleanCount, date: o.date, diffPrev });
@@ -1227,8 +1287,8 @@ function computeThuocState(allObjs, dam) {
       partialRows = [];
       lastCleanDate = o.date || lastCleanDate;
     } else {
-      progress = Math.min(max, p);
-      partialRows.push({ date: o.date, dayG: progress });
+      progress = step.nextProg;
+      partialRows.push({ date: o.date, delta: step.delta, dayG: progress });
     }
   }
 
@@ -1248,43 +1308,59 @@ function computeThuocState(allObjs, dam) {
 
 async function recordDiThuoc(damList, dateObj, chatId, userName, gDelta = null) {
   const dateYmd = ymd(dateObj);
-  const rows = await getSeasonDataRows();
+  const rows = await getSeasonDataRows(true);
   const objs = rows.map(rowToObj);
+  const objsUpToDate = objs.filter((o) => !o.date || o.date <= dateYmd);
   const reportItems = [];
 
   for (const dam of damList) {
     const damU = dam.toUpperCase();
     const cfg = DAMS_CONFIG[damU] || {};
-    const st = computeThuocState(objs, damU);
+    const st = computeThuocState(objsUpToDate, damU);
     const max = st.max;
     const lan = st.currentLan;
 
+    let actualDelta;
     let newProgress;
     let tinhHinh;
+    let isClean;
 
-    if (!gDelta) {
+    if (!gDelta || Number(gDelta) <= 0) {
+      actualDelta = st.progress > 0 ? Math.max(1, max - st.progress) : max;
       newProgress = max;
-      tinhHinh = "Đi thuốc sạch";
+      isClean = true;
+      tinhHinh = st.progress > 0 ? `Đi thuốc (+${actualDelta}đ · đủ ${max}/${max})` : "Đi thuốc sạch";
     } else {
-      newProgress = Math.min(max, st.progress + Number(gDelta));
-      tinhHinh = newProgress >= max ? "Đi thuốc sạch" : "Đi thuốc dỡ";
+      actualDelta = Math.max(1, Math.round(Number(gDelta)));
+      const sum = st.progress + actualDelta;
+      if (sum >= max) {
+        actualDelta = st.progress > 0 ? Math.max(1, max - st.progress) : max;
+        newProgress = max;
+        isClean = true;
+        tinhHinh = st.progress > 0 ? `Đi thuốc (+${actualDelta}đ · đủ ${max}/${max})` : "Đi thuốc sạch";
+      } else {
+        newProgress = sum;
+        isClean = false;
+        tinhHinh = `Đi thuốc dỡ (+${actualDelta}đ · ${newProgress}/${max})`;
+      }
     }
 
     let kcMsg = "";
-    if (tinhHinh === "Đi thuốc sạch") {
+    if (isClean) {
+      const stepDesc = st.progress > 0 ? `Đi tiếp ${actualDelta}đ → đủ ${max}/${max}đ` : `Đủ ${max}/${max}đ`;
       if (st.lastCleanDate) {
         const kc = diffDays(st.lastCleanDate, dateYmd);
-        kcMsg = `Lần ${lan} (${newProgress}/${max}đ) - Cách Lần ${lan - 1} (${st.lastCleanDate}): ${kc} ngày`;
+        kcMsg = `Lần ${lan} (${stepDesc}) - Cách Lần ${lan - 1} (${st.lastCleanDate}): ${kc} ngày`;
       } else if (cfg.ngayTha) {
         const kc = diffDays(cfg.ngayTha, dateYmd);
-        kcMsg = `Lần 1 (${newProgress}/${max}đ) - Sau thả ${kc} ngày`;
+        kcMsg = `Lần 1 (${stepDesc}) - Sau thả ${kc} ngày`;
       } else {
-        kcMsg = `Lần ${lan} (${newProgress}/${max}đ)`;
+        kcMsg = `Lần ${lan} (${stepDesc})`;
       }
       await upsertDamConfig(damU, { ngayThuocCuoi: dateYmd });
     } else {
       const remain = Math.max(0, max - newProgress);
-      kcMsg = `Lần ${lan} (Đi dỡ ${newProgress}/${max}đ - còn ${remain}đ)`;
+      kcMsg = `Lần ${lan} (Đi ${actualDelta}đ · lũy kế ${newProgress}/${max}đ - còn ${remain}đ)`;
     }
 
     await appendSeasonDataRow([
@@ -1292,7 +1368,7 @@ async function recordDiThuoc(damList, dateObj, chatId, userName, gDelta = null) 
       dateYmd,
       userName,
       damU,
-      newProgress,
+      actualDelta,
       max,
       tinhHinh,
       0,
@@ -2155,16 +2231,12 @@ async function syncDamLatestDatesFromData(dam) {
   if (!damU || damU === "TOÀN TÀU") return;
   if (!DAMS_CONFIG[damU]) return;
 
-  const rows = await getSeasonDataRows();
-  const objs = sortByDateTs(rows.map(rowToObj)).filter((o) => o.bai === damU);
-
-  let latestThuoc = "";
+  const rows = await getSeasonDataRows(true);
+  const allObjs = sortByDateTs(rows.map(rowToObj));
+  const latestThuoc = computeThuocState(allObjs, damU).lastCleanDate || "";
   let latestTach = "";
-  for (const o of objs) {
-    if ((o.tinhHinh === "Đi thuốc" || o.tinhHinh === "Đi thuốc sạch") && o.date) {
-      latestThuoc = o.date;
-    }
-    if (o.tinhHinh && o.tinhHinh.includes("Tách") && o.date) latestTach = o.date;
+  for (const o of allObjs) {
+    if (o.bai === damU && o.tinhHinh && o.tinhHinh.includes("Tách") && o.date) latestTach = o.date;
   }
 
   await upsertDamConfig(damU, {
