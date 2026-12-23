@@ -707,6 +707,11 @@ function resolveSegmentStep(o, prevProgress, curMax, isThuoc) {
     max = rowMax;
   }
 
+  const isRoundClose = !isThuoc && (tLow.includes("chốt xong vòng") || tLow.includes("chot xong vong"));
+  if (isRoundClose) {
+    return { delta: 0, nextProg: prevProgress, isClean: true, max, isRoundClose: true };
+  }
+
   const isCleanExact = isThuoc
     ? (t === "Đi thuốc" || t === "Đi thuốc sạch")
     : t.includes("Cắt sạch");
@@ -763,13 +768,15 @@ function computeBaiState(allObjs, bai) {
 
   for (const o of sorted) {
     if (!isWorkRow(o)) continue;
-    lastWorkDate = o.date || lastWorkDate;
     const step = resolveSegmentStep(o, progress, max, false);
     max = step.max;
+    if (!step.isRoundClose) {
+      lastWorkDate = o.date || lastWorkDate;
+    }
     if (step.isClean) {
       cleanDone += 1;
       progress = 0;
-      lastCleanDate = o.date || lastCleanDate;
+      lastCleanDate = step.isRoundClose ? (lastWorkDate || o.date || lastCleanDate) : (o.date || lastCleanDate);
     } else {
       progress = step.nextProg;
     }
@@ -3917,6 +3924,29 @@ app.post("/api/action", async (req, res) => {
       await getSeasonDataRows(true);
       if (oldBai) await syncDamLatestDatesFromData(oldBai);
       return res.json({ ok: true, deletedRowNum: rowNum, bai: oldBai, message: `Đã xóa dòng #${rowNum}` });
+    }
+
+    if (type === "CLOSE_CUT_ROUND") {
+      const bai = String(req.body?.bai || "").trim().toUpperCase();
+      if (!bai) return res.status(400).json({ ok: false, error: "Thiếu tên đám" });
+      const rows = await getSeasonDataRows(true);
+      const allObjs = rows.map(rowToObj);
+      const st = computeBaiState(allObjs, bai);
+      const maxG = Math.max(1, Number(req.body?.maxG || st.max || getDamMax(bai) || 60));
+      const prog = Math.max(0, Number(req.body?.progress != null ? req.body.progress : st.progress));
+      const rem = Math.max(0, maxG - prog);
+      const vong = Math.max(1, Number(req.body?.vong || st.currentVong || 1));
+      const refDate = String(req.body?.date || st.lastWorkDate || dateYmd).trim();
+      const tsIso = String(req.body?.ts || new Date().toISOString()).trim();
+      const tinhHinh = String(req.body?.tinhHinh || `Cắt chốt xong vòng (dừng ${prog}/${maxG}đ)`).trim();
+      const note = String(req.body?.note || `Chốt xong Vòng ${vong} (không cắt nốt ${rem}đ)`).trim();
+      await appendSeasonDataRow([
+        tsIso, refDate, userName, bai,
+        0, maxG, tinhHinh, 0, 0, 0, 0, note,
+      ]);
+      await getSeasonDataRows(true);
+      await syncDamLatestDatesFromData(bai);
+      return res.json({ ok: true, bai, message: `Đã chốt xong Vòng ${vong} cho ${bai} (dừng ${prog}/${maxG}đ)` });
     }
 
     if (type === "DELETE_ROW_MATCH") {
